@@ -1,0 +1,5 @@
+dry-run.log
+source/ShutdownPC.exe
+*.user
+Thumbs.db
+desktop.ini
