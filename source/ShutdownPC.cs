@@ -3,9 +3,11 @@
 // (входит в состав Windows 10).
 //
 // Окна подтверждения нет: запуск сразу ставит штатное завершение работы
-// с задержкой (по умолчанию 10 секунд). В течение задержки выключение можно
-// отменить тем же exe с аргументом /a. Принудительное закрытие программ (/f)
-// не используется никогда: Windows закрывает программы штатным образом.
+// с задержкой (по умолчанию 10 секунд). На время задержки показывается
+// небольшое окно с обратным отсчётом и кнопкой "Отмена": она прерывает
+// выключение. То же самое делает закрытие окна. Принудительное закрытие
+// программ (/f) не используется никогда: Windows закрывает программы
+// штатным образом.
 //
 // Программа только выключает. Обновления Windows она не проверяет и в их
 // установку не вмешивается: этим занимается сама Windows и отдельная
@@ -15,6 +17,7 @@
 
 using System;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Reflection;
 using System.Text;
@@ -24,8 +27,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Портативная кнопка выключения компьютера")]
 [assembly: AssemblyProduct("ShutdownPC")]
 [assembly: AssemblyCopyright("")]
-[assembly: AssemblyVersion("1.4.0.0")]
-[assembly: AssemblyFileVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 
 internal static class Program
 {
@@ -82,6 +85,15 @@ internal static class Program
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
                 return 4;
+            }
+
+            // Окно с отсчётом нужно только тогда, когда есть что отменять.
+            if (s_delay > 0)
+            {
+                using (CountdownForm form = new CountdownForm(s_delay))
+                {
+                    Application.Run(form);
+                }
             }
 
             return 0;
@@ -217,8 +229,8 @@ internal static class Program
             "Портативная кнопка выключения компьютера." + Environment.NewLine +
             Environment.NewLine +
             "Запуск без аргументов закрывает программы штатным образом и выключает" + Environment.NewLine +
-            "компьютер с задержкой 10 секунд. В течение задержки выключение можно" + Environment.NewLine +
-            "отменить этим же файлом с аргументом /a." + Environment.NewLine +
+            "компьютер с задержкой 10 секунд. На время задержки показывается окно" + Environment.NewLine +
+            "с обратным отсчётом и кнопкой «Отмена»: она прерывает выключение." + Environment.NewLine +
             Environment.NewLine +
             "Аргументы:" + Environment.NewLine +
             "  /a            отменить запланированное выключение" + Environment.NewLine +
@@ -232,5 +244,152 @@ internal static class Program
             "штатным образом, с сохранением данных.";
 
         MessageBox.Show(text, "Выключение компьютера", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+}
+
+// Окно обратного отсчёта. Ничего не решает само: команда выключения уже
+// передана Windows, окно показывает, сколько осталось, и позволяет отменить.
+internal sealed class CountdownForm : Form
+{
+    private const int ButtonHeight = 44;
+
+    private int remaining;
+    private readonly Timer timer;
+    private readonly Label label;
+    private bool closing;
+
+    internal CountdownForm(int seconds)
+    {
+        remaining = seconds;
+
+        Text = "Выключение компьютера";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        ShowIcon = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        TopMost = true;
+        ClientSize = new Size(330, 150);
+        BackColor = SystemColors.Window;
+        Font = new Font("Segoe UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
+
+        label = new Label();
+        // AutoSize не даёт тексту переноситься на вторую строку: подпись
+        // всегда в одну строку, окно при необходимости расширяется.
+        label.AutoSize = true;
+        label.TextAlign = ContentAlignment.MiddleCenter;
+        label.Font = new Font("Segoe UI", 22F, FontStyle.Regular, GraphicsUnit.Point);
+
+        Button cancel = new Button();
+        cancel.Text = "Отмена";
+        cancel.Dock = DockStyle.Bottom;
+        cancel.Height = ButtonHeight;
+        cancel.Font = new Font("Segoe UI", 10.5F, FontStyle.Bold, GraphicsUnit.Point);
+        // Спокойный серый в тон рамке окна: кнопка читается как главное
+        // действие, но не спорит с системным оформлением.
+        cancel.FlatStyle = FlatStyle.Flat;
+        cancel.FlatAppearance.BorderSize = 1;
+        cancel.FlatAppearance.BorderColor = Color.FromArgb(173, 173, 173);
+        cancel.BackColor = Color.FromArgb(228, 228, 228);
+        cancel.ForeColor = Color.FromArgb(32, 32, 32);
+        cancel.FlatAppearance.MouseOverBackColor = Color.FromArgb(214, 214, 214);
+        cancel.FlatAppearance.MouseDownBackColor = Color.FromArgb(200, 200, 200);
+        cancel.Click += new EventHandler(OnCancelButton);
+        CancelButton = cancel;
+
+        Controls.Add(label);
+        Controls.Add(cancel);
+
+        UpdateLabel();
+
+        timer = new Timer();
+        timer.Interval = 1000;
+        timer.Tick += new EventHandler(OnTick);
+        timer.Start();
+    }
+
+    private void UpdateLabel()
+    {
+        label.Text = "Выключение через " + remaining.ToString() + " с";
+
+        // Ширина окна подгоняется под строку, чтобы она гарантированно
+        // помещалась целиком и не переносилась.
+        int needed = label.Width + 56;
+        if (ClientSize.Width < needed)
+        {
+            ClientSize = new Size(needed, ClientSize.Height);
+        }
+
+        label.Left = (ClientSize.Width - label.Width) / 2;
+        label.Top = (ClientSize.Height - ButtonHeight - label.Height) / 2;
+    }
+
+    private void OnTick(object sender, EventArgs e)
+    {
+        remaining--;
+        if (remaining <= 0)
+        {
+            closing = true;
+            timer.Stop();
+            Close();
+            return;
+        }
+        UpdateLabel();
+    }
+
+    private void OnCancelButton(object sender, EventArgs e)
+    {
+        CancelShutdown();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        // Любое закрытие окна, кроме завершения отсчёта и выключения самой
+        // Windows, означает то же, что кнопка «Отмена»: отменить выключение
+        // безопаснее, чем выключить по ошибке.
+        if (!closing && e.CloseReason != CloseReason.WindowsShutDown)
+        {
+            e.Cancel = true;
+            CancelShutdown();
+            return;
+        }
+
+        base.OnFormClosing(e);
+    }
+
+    private void CancelShutdown()
+    {
+        closing = true;
+        timer.Stop();
+
+        try
+        {
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = Path.Combine(Environment.SystemDirectory, "shutdown.exe");
+            psi.Arguments = "/a";
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.WindowStyle = ProcessWindowStyle.Hidden;
+
+            Process proc = Process.Start(psi);
+            if (proc != null && proc.WaitForExit(5000) && proc.ExitCode != 0)
+            {
+                MessageBox.Show(
+                    "Отменить не удалось: выключение уже началось.",
+                    "Выключение компьютера",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                "Не удалось отменить выключение." + Environment.NewLine + Environment.NewLine + ex.Message,
+                "Выключение компьютера",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+        }
+
+        Close();
     }
 }
