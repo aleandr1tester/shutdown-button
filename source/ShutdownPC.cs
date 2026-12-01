@@ -64,20 +64,11 @@ internal static class Program
 
         try
         {
-            ProcessStartInfo psi = new ProcessStartInfo();
-            psi.FileName = Path.Combine(Environment.SystemDirectory, "shutdown.exe");
-            psi.Arguments = commandArgs;
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.WindowStyle = ProcessWindowStyle.Hidden;
-
-            Process proc = Process.Start(psi);
-
             if (s_cancel)
             {
-                if (proc == null) return 0;
-                if (!proc.WaitForExit(5000)) return 0;
-                if (proc.ExitCode == 0) return 0;
+                int cancelCode = Execute("/a");
+                if (cancelCode == -1) return 0;
+                if (cancelCode == 0) return 0;
 
                 MessageBox.Show(
                     "Выключение не запланировано — отменять нечего.",
@@ -87,15 +78,32 @@ internal static class Program
                 return 4;
             }
 
-            // Окно с отсчётом нужно только тогда, когда есть что отменять.
+            // Отсчёт ведёт сама программа, а не Windows: иначе система
+            // показывает своё синее окно и перекрывает наше.
             if (s_delay > 0)
             {
-                using (CountdownForm form = new CountdownForm(s_delay))
+                bool created;
+                using (System.Threading.Mutex guard = new System.Threading.Mutex(true, "ShutdownPC.Countdown", out created))
                 {
-                    Application.Run(form);
+                    // Второй запуск во время отсчёта ничего не делает.
+                    if (!created) return 6;
+
+                    try
+                    {
+                        using (CountdownForm form = new CountdownForm(s_delay, s_restart))
+                        {
+                            Application.Run(form);
+                        }
+                    }
+                    finally
+                    {
+                        guard.ReleaseMutex();
+                    }
                 }
+                return 0;
             }
 
+            Execute(s_restart ? "/r /t 0" : "/s /t 0");
             return 0;
         }
         catch (Exception ex)
@@ -108,6 +116,23 @@ internal static class Program
                 MessageBoxIcon.Error);
             return 3;
         }
+    }
+
+    // Запускает системный shutdown.exe и возвращает его код возврата.
+    // -1 означает, что запустить не удалось.
+    internal static int Execute(string arguments)
+    {
+        ProcessStartInfo psi = new ProcessStartInfo();
+        psi.FileName = Path.Combine(Environment.SystemDirectory, "shutdown.exe");
+        psi.Arguments = arguments;
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        psi.WindowStyle = ProcessWindowStyle.Hidden;
+
+        Process proc = Process.Start(psi);
+        if (proc == null) return -1;
+        if (!proc.WaitForExit(15000)) return -1;
+        return proc.ExitCode;
     }
 
     // ---------------------------------------------------------------- аргументы
@@ -178,8 +203,7 @@ internal static class Program
 
         StringBuilder sb = new StringBuilder();
         sb.Append(s_restart ? "/r" : "/s");
-        sb.Append(" /t ");
-        sb.Append(s_delay.ToString());
+        sb.Append(" /t 0");
         return sb.ToString();
     }
 
@@ -228,15 +252,16 @@ internal static class Program
         string text =
             "Портативная кнопка выключения компьютера." + Environment.NewLine +
             Environment.NewLine +
-            "Запуск без аргументов закрывает программы штатным образом и выключает" + Environment.NewLine +
-            "компьютер с задержкой 10 секунд. На время задержки показывается окно" + Environment.NewLine +
-            "с обратным отсчётом и кнопкой «Отмена»: она прерывает выключение." + Environment.NewLine +
+            "Запуск без аргументов показывает окно с обратным отсчётом на 10 секунд," + Environment.NewLine +
+            "после чего закрывает программы штатным образом и выключает компьютер." + Environment.NewLine +
+            "Кнопка «Отмена» в окне прерывает отсчёт: пока он идёт, выключение" + Environment.NewLine +
+            "ещё не запланировано." + Environment.NewLine +
             Environment.NewLine +
             "Аргументы:" + Environment.NewLine +
-            "  /a            отменить запланированное выключение" + Environment.NewLine +
+            "  /a            отменить выключение, назначенное другим способом" + Environment.NewLine +
             "  /r            перезагрузка вместо выключения" + Environment.NewLine +
             "  /t:30         задержка в секундах, 0-600, по умолчанию 10" + Environment.NewLine +
-            "  /t:0          без задержки, отменить будет нельзя" + Environment.NewLine +
+            "  /t:0          без отсчёта, сразу" + Environment.NewLine +
             "  /dry-run      показать команду, ничего не выключая" + Environment.NewLine +
             "  /?            эта справка" + Environment.NewLine +
             Environment.NewLine +
@@ -247,20 +272,23 @@ internal static class Program
     }
 }
 
-// Окно обратного отсчёта. Ничего не решает само: команда выключения уже
-// передана Windows, окно показывает, сколько осталось, и позволяет отменить.
+// Окно обратного отсчёта. Отсчёт ведёт сама программа: пока он идёт,
+// выключение ещё не запланировано, поэтому «Отмена» — это просто закрытие
+// окна. Когда счёт дошёл до нуля, вызывается shutdown.exe с нулевой
+// задержкой, и появляется уже только системное закрытие программ.
 internal sealed class CountdownForm : Form
 {
     private const int ButtonHeight = 44;
 
     private int remaining;
+    private readonly bool restart;
     private readonly Timer timer;
     private readonly Label label;
-    private bool closing;
 
-    internal CountdownForm(int seconds)
+    internal CountdownForm(int seconds, bool restart)
     {
         remaining = seconds;
+        this.restart = restart;
 
         Text = "Выключение компьютера";
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -329,8 +357,8 @@ internal sealed class CountdownForm : Form
         remaining--;
         if (remaining <= 0)
         {
-            closing = true;
             timer.Stop();
+            StartShutdown();
             Close();
             return;
         }
@@ -339,57 +367,39 @@ internal sealed class CountdownForm : Form
 
     private void OnCancelButton(object sender, EventArgs e)
     {
-        CancelShutdown();
-    }
-
-    protected override void OnFormClosing(FormClosingEventArgs e)
-    {
-        // Любое закрытие окна, кроме завершения отсчёта и выключения самой
-        // Windows, означает то же, что кнопка «Отмена»: отменить выключение
-        // безопаснее, чем выключить по ошибке.
-        if (!closing && e.CloseReason != CloseReason.WindowsShutDown)
-        {
-            e.Cancel = true;
-            CancelShutdown();
-            return;
-        }
-
-        base.OnFormClosing(e);
-    }
-
-    private void CancelShutdown()
-    {
-        closing = true;
+        // Пока идёт отсчёт, выключение ещё не запланировано: достаточно
+        // закрыть окно. Отменять в Windows нечего.
         timer.Stop();
+        Close();
+    }
+
+    private void StartShutdown()
+    {
+        string arguments = restart ? "/r /t 0" : "/s /t 0";
 
         try
         {
-            ProcessStartInfo psi = new ProcessStartInfo();
-            psi.FileName = Path.Combine(Environment.SystemDirectory, "shutdown.exe");
-            psi.Arguments = "/a";
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.WindowStyle = ProcessWindowStyle.Hidden;
-
-            Process proc = Process.Start(psi);
-            if (proc != null && proc.WaitForExit(5000) && proc.ExitCode != 0)
+            int code = Program.Execute(arguments);
+            if (code != 0)
             {
                 MessageBox.Show(
-                    "Отменить не удалось: выключение уже началось.",
+                    (code == -1
+                        ? "Не удалось запустить shutdown.exe."
+                        : "Windows отказалась выполнить выключение, код " + code.ToString() + ".") +
+                    Environment.NewLine + Environment.NewLine +
+                    "Попробуйте выключить компьютер через меню «Пуск».",
                     "Выключение компьютера",
                     MessageBoxButtons.OK,
-                    MessageBoxIcon.Warning);
+                    MessageBoxIcon.Error);
             }
         }
         catch (Exception ex)
         {
             MessageBox.Show(
-                "Не удалось отменить выключение." + Environment.NewLine + Environment.NewLine + ex.Message,
+                "Не удалось выполнить выключение." + Environment.NewLine + Environment.NewLine + ex.Message,
                 "Выключение компьютера",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
         }
-
-        Close();
     }
 }
